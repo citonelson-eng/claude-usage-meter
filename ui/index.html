@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude usage</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f1e1d; --muted: #6b6a64; --track: rgba(0,0,0,.08);
+    --border: rgba(0,0,0,.14); --tick: #6b6a64; --hover: rgba(0,0,0,.06);
+    --green: #639922; --amber: #EF9F27; --red: #E24B4A; --warn: #854F0B;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #262624; --fg: #f0eee6; --muted: #a3a29b; --track: rgba(255,255,255,.13);
+      --border: rgba(255,255,255,.16); --tick: #d3d1c7; --hover: rgba(255,255,255,.08); --warn: #FAC775;
+    }
+  }
+  html, body {
+    margin: 0; background: transparent; color: var(--fg); overflow: hidden;
+    font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    user-select: none; -webkit-user-select: none; cursor: default;
+  }
+  #card {
+    width: 256px; margin: 4px; box-sizing: border-box; padding: 12px 14px 14px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+  }
+  .head { display: flex; align-items: center; justify-content: space-between; }
+  .title { font-weight: 600; }
+  .sub { font-size: 11px; color: var(--muted); }
+  .btns { display: flex; gap: 2px; margin-right: -6px; }
+  .btns button {
+    border: 0; background: none; color: var(--muted); font: inherit; font-size: 14px;
+    width: 24px; height: 24px; border-radius: 6px; line-height: 24px; padding: 0; cursor: pointer;
+  }
+  .btns button:hover { background: var(--hover); color: var(--fg); }
+  .meter { margin-top: 12px; }
+  .row { display: flex; justify-content: space-between; margin-bottom: 5px; }
+  .pct { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bar { position: relative; height: 8px; background: var(--track); border-radius: 4px; }
+  .fill { height: 100%; border-radius: 4px; }
+  .tick { position: absolute; top: -3px; width: 2px; height: 14px; margin-left: -1px; background: var(--tick); border-radius: 1px; }
+  .note { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .note.hot { color: var(--warn); }
+  .msg { font-size: 12px; color: var(--warn); margin-top: 10px; }
+  #pill {
+    display: inline-flex; gap: 10px; align-items: center; margin: 4px; padding: 6px 14px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 999px; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .sep { color: var(--muted); }
+  body.collapsed #card, body:not(.collapsed) #pill { display: none; }
+</style>
+</head>
+<body>
+  <div id="card">
+    <div class="head">
+      <div>
+        <div class="title">Claude usage</div>
+        <div class="sub" id="sub">Loading…</div>
+      </div>
+      <div class="btns">
+        <button id="b-refresh" title="Refresh now" aria-label="Refresh now">↻</button>
+        <button id="b-collapse" title="Collapse (or double-click)" aria-label="Collapse">–</button>
+        <button id="b-hide" title="Hide (click the tray icon to bring it back)" aria-label="Hide">×</button>
+      </div>
+    </div>
+    <div id="meters"></div>
+    <div class="msg" id="msg"></div>
+  </div>
+  <div id="pill" title="Double-click to expand"></div>
+
+<script>
+  const T = window.__TAURI__;
+  const win = T.window.getCurrentWindow();
+  const $ = (id) => document.getElementById(id);
+  let snap = null;
+  let collapsed = localStorage.getItem("collapsed") === "1";
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const color = (p) => (p >= 90 ? "var(--red)" : p >= 70 ? "var(--amber)" : "var(--green)");
+
+  function resets(iso) {
+    if (!iso) return "";
+    const ms = new Date(iso) - Date.now();
+    if (ms <= 0) return "Resetting now";
+    const m = Math.round(ms / 60000);
+    if (m < 60) return `Resets in ${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `Resets in ${h}h ${m % 60}m`;
+    return "Resets " + new Date(iso).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+  }
+
+  function elapsed(m) {
+    if (!m.resets_at || !m.window_secs) return null;
+    const left = (new Date(m.resets_at) - Date.now()) / 1000;
+    return Math.min(1, Math.max(0, 1 - left / m.window_secs));
+  }
+
+  function ago(iso) {
+    const s = (Date.now() - new Date(iso)) / 1000;
+    if (s < 60) return "just now";
+    const m = Math.floor(s / 60);
+    return m < 60 ? `${m}m ago` : `${Math.floor(m / 60)}h ago`;
+  }
+
+  function render() {
+    const meters = snap?.meters ?? [];
+    const sub = [];
+    if (snap?.plan) sub.push(snap.plan);
+    sub.push(snap?.fetched_at ? "updated " + ago(snap.fetched_at) : snap?.error ? "not connected" : "loading…");
+    $("sub").textContent = sub.join(" · ");
+
+    $("meters").innerHTML = meters.map((m) => {
+      const p = Math.round(m.percent);
+      const e = elapsed(m);
+      const ahead = e !== null && m.percent / 100 > e + 0.1;
+      const note = [resets(m.resets_at), e === null ? "" : ahead ? "ahead of pace" : "on pace"].filter(Boolean).join(" · ");
+      return `<div class="meter">
+        <div class="row"><span>${esc(m.label)}</span><span class="pct">${p}%</span></div>
+        <div class="bar">
+          <div class="fill" style="width:${Math.min(100, p)}%;background:${color(p)}"></div>
+          ${e === null ? "" : `<div class="tick" style="left:${(e * 100).toFixed(1)}%" title="How far through this window you are"></div>`}
+        </div>
+        <div class="note${ahead ? " hot" : ""}">${esc(note)}</div>
+      </div>`;
+    }).join("");
+
+    $("msg").textContent = snap?.error ?? "";
+
+    $("pill").innerHTML = meters.length
+      ? meters.map((m) => `<span><span class="dot" style="background:${color(m.percent)}"></span>${esc(m.short)} ${Math.round(m.percent)}%</span>`).join('<span class="sep">|</span>')
+      : `<span>Claude usage –</span>`;
+
+    document.body.classList.toggle("collapsed", collapsed);
+    fit();
+  }
+
+  async function fit() {
+    await new Promise(requestAnimationFrame);
+    const r = (collapsed ? $("pill") : $("card")).getBoundingClientRect();
+    await win.setSize(new T.dpi.LogicalSize(Math.ceil(r.width) + 8, Math.ceil(r.height) + 8));
+  }
+
+  function setCollapsed(v) {
+    collapsed = v;
+    localStorage.setItem("collapsed", v ? "1" : "0");
+    render();
+  }
+
+  // Drag the window once the mouse moves a few pixels, so clicks and double-clicks still work.
+  let down = null;
+  document.addEventListener("mousedown", (e) => {
+    if (e.button === 0 && !e.target.closest("button")) down = { x: e.screenX, y: e.screenY };
+  });
+  document.addEventListener("mousemove", (e) => {
+    if (down && (e.buttons & 1) && Math.abs(e.screenX - down.x) + Math.abs(e.screenY - down.y) > 3) {
+      down = null;
+      win.startDragging();
+    }
+  });
+  document.addEventListener("mouseup", () => (down = null));
+  document.addEventListener("dblclick", (e) => {
+    if (!e.target.closest("button")) setCollapsed(!collapsed);
+  });
+
+  $("b-refresh").onclick = () => T.core.invoke("refresh_now");
+  $("b-collapse").onclick = () => setCollapsed(true);
+  $("b-hide").onclick = () => win.hide();
+
+  T.event.listen("usage", (e) => { snap = e.payload; render(); });
+  T.core.invoke("get_snapshot").then((s) => { if (!snap) { snap = s; render(); } });
+  setInterval(render, 30000);
+  render();
+</script>
+</body>
+</html>

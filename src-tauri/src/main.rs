@@ -644,6 +644,8 @@ async fn refresh_now(app: AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        // Opening the app again while it's running just shows the meter card.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(

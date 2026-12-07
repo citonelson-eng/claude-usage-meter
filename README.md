@@ -2,7 +2,8 @@
 
 A small always-on-top meter for your Claude plan limits. It shows one bar for each limit your plan has: the 5-hour **Session** limit, the **Weekly** limit and, on Max plans, the per-model weekly limits.
 
-- **Tray icon (Windows) / menu bar icon (Mac):** a ring that fills up with your highest meter. Hover over it for the numbers. Click it to show or hide the meter window.
+- **Windows tray:** two icons with your numbers drawn in. The **filled** tile is your Session %, the **outlined** tile is your Weekly %. Hover over either for the reset time. Click either to show or hide the meter window. Windows hides new tray icons behind the **^** arrow; to keep them visible, right-click the taskbar → **Taskbar settings** → **Other system tray icons** and turn on **Claude Usage Meter** (both entries).
+- **Mac menu bar:** a ring plus your numbers as text, for example "S 60%  W 59%". Click it to show or hide the meter window.
 - **Meter window:** stays on top of other windows. Drag it anywhere. Double-click it, or press **–**, to shrink it to a one-line pill. Double-click the pill to expand it again. **×** hides the window; the tray icon stays.
 - **Bar colors:** green under 70%, amber from 70%, red from 90%.
 - **Tick mark:** shows how far you are through the current window. If the bar is past the tick, you're using the limit faster than time is passing ("ahead of pace").

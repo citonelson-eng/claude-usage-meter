@@ -18,6 +18,8 @@ use tauri_plugin_notification::NotificationExt;
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const POLL_SECS: u64 = 120;
 const TRAY_ID: &str = "meter";
+#[cfg(not(target_os = "macos"))]
+const TRAY_WEEK_ID: &str = "meter-week";
 
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -478,26 +480,136 @@ fn ring_icon(pct: Option<f64>) -> Image<'static> {
     Image::new_owned(buf, S, S)
 }
 
-fn update_tray(app: &AppHandle, snap: &Snapshot) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
-    let top = snap
-        .meters
-        .iter()
-        .map(|m| m.percent)
-        .fold(None, |a: Option<f64>, p| Some(a.map_or(p, |x| x.max(p))));
-    let _ = tray.set_icon(Some(ring_icon(top)));
-    let tip = if snap.meters.is_empty() {
-        snap.error.clone().unwrap_or_else(|| "Claude usage".into())
-    } else {
-        snap.meters
-            .iter()
-            .map(|m| format!("{} {}%", m.label, m.percent.round()))
-            .collect::<Vec<_>>()
-            .join(" · ")
+/// 3x5 pixel digits, one row per byte (bits 2..0 = left..right).
+fn glyph(c: char) -> [u8; 5] {
+    match c {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        _ => [0, 0, 7, 0, 0],
+    }
+}
+
+/// Signed distance from a pixel centre to a 32x32 rounded square inset by `inset`.
+fn rounded_dist(px: f64, py: f64, inset: f64, radius: f64) -> f64 {
+    let half = 16.0 - inset;
+    let qx = ((px - 16.0).abs() - (half - radius)).max(0.0);
+    let qy = ((py - 16.0).abs() - (half - radius)).max(0.0);
+    (qx * qx + qy * qy).sqrt() - radius
+}
+
+/// A tray icon showing a percentage as digits. `solid` draws a filled tile
+/// (used for Session); otherwise an outlined tile with coloured digits (Weekly).
+fn number_icon(pct: Option<f64>, solid: bool) -> Image<'static> {
+    const S: u32 = 32;
+    let text = match pct {
+        Some(p) => format!("{}", p.round().clamp(0.0, 999.0) as i64),
+        None => "-".into(),
     };
-    let _ = tray.set_tooltip(Some(tip));
+    let col = pct.map(color_for).unwrap_or([0x88, 0x87, 0x80]);
+    let ink: [u8; 3] = if !solid {
+        col
+    } else if pct.is_some_and(|p| (70.0..90.0).contains(&p)) {
+        [0x41, 0x24, 0x02]
+    } else {
+        [0xFF, 0xFF, 0xFF]
+    };
+    let mut buf = vec![0u8; (S * S * 4) as usize];
+    let mut put = |x: u32, y: u32, rgb: [u8; 3], a: f64| {
+        let i = ((y * S + x) * 4) as usize;
+        let a = (a.clamp(0.0, 1.0) * 255.0) as u8;
+        if a >= buf[i + 3] {
+            buf[i..i + 3].copy_from_slice(&rgb);
+            buf[i + 3] = a;
+        }
+    };
+    for y in 0..S {
+        for x in 0..S {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let outer = (0.5 - rounded_dist(px, py, 0.5, 7.0)).clamp(0.0, 1.0);
+            let cover = if solid {
+                outer
+            } else {
+                let inner = (0.5 - rounded_dist(px, py, 3.5, 4.5)).clamp(0.0, 1.0);
+                (outer - inner).max(0.0)
+            };
+            if cover > 0.0 {
+                put(x, y, col, cover);
+            }
+        }
+    }
+    let n = text.chars().count() as u32;
+    let scale = if n <= 2 { 4 } else { 3 };
+    let gap = if n <= 2 { 2 } else { 1 };
+    let width = n * 3 * scale + (n - 1) * gap;
+    let (x0, y0) = ((S - width) / 2, (S - 5 * scale) / 2);
+    for (i, c) in text.chars().enumerate() {
+        let g = glyph(c);
+        let cx = x0 + i as u32 * (3 * scale + gap);
+        for (row, bits) in g.iter().enumerate() {
+            for colx in 0..3u32 {
+                if bits & (4 >> colx) != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let (x, y) = (cx + colx * scale + dx, y0 + row as u32 * scale + dy);
+                            let i = ((y * S + x) * 4) as usize;
+                            buf[i..i + 3].copy_from_slice(&ink);
+                            buf[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Image::new_owned(buf, S, S)
+}
+
+fn tip_for(m: Option<&Meter>, name: &str, snap: &Snapshot) -> String {
+    match m {
+        Some(m) => format!("{name} {}% · {}", m.percent.round(), resets_in(&m.resets_at)),
+        None => snap.error.clone().unwrap_or_else(|| format!("{name}: no data yet")),
+    }
+}
+
+fn update_tray(app: &AppHandle, snap: &Snapshot) {
+    let session = snap.meters.iter().find(|m| m.key == "five_hour");
+    let weekly = snap.meters.iter().find(|m| m.key == "seven_day");
+
     #[cfg(target_os = "macos")]
-    let _ = tray.set_title(top.map(|p| format!("{}%", p.round())));
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let top = snap
+            .meters
+            .iter()
+            .map(|m| m.percent)
+            .fold(None, |a: Option<f64>, p| Some(a.map_or(p, |x| x.max(p))));
+        let _ = tray.set_icon(Some(ring_icon(top)));
+        let fmt = |m: Option<&Meter>| m.map_or("–".to_string(), |m| format!("{}%", m.percent.round()));
+        let _ = tray.set_title(Some(format!("S {}  W {}", fmt(session), fmt(weekly))));
+        let _ = tray.set_tooltip(Some(format!(
+            "{}\n{}",
+            tip_for(session, "Session", snap),
+            tip_for(weekly, "Weekly", snap)
+        )));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            let _ = tray.set_icon(Some(number_icon(session.map(|m| m.percent), true)));
+            let _ = tray.set_tooltip(Some(tip_for(session, "Session", snap)));
+        }
+        if let Some(tray) = app.tray_by_id(TRAY_WEEK_ID) {
+            let _ = tray.set_icon(Some(number_icon(weekly.map(|m| m.percent), false)));
+            let _ = tray.set_tooltip(Some(tip_for(weekly, "Weekly", snap)));
+        }
+    }
 }
 
 fn show_window(app: &AppHandle) {
@@ -560,37 +672,49 @@ fn main() {
             let menu = Menu::with_items(app, &[&show, &refresh_item, &sep, &login, &quit])?;
             let login_item = login.clone();
 
-            TrayIconBuilder::with_id(TRAY_ID)
-                .icon(ring_icon(None))
-                .tooltip("Claude usage")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(move |app, ev| match ev.id().as_ref() {
-                    "show" => show_window(app),
-                    "refresh" => {
-                        let a = app.clone();
-                        std::thread::spawn(move || refresh(&a));
-                    }
-                    "login" => {
-                        let al = app.autolaunch();
-                        let on = al.is_enabled().unwrap_or(false);
-                        let _ = if on { al.disable() } else { al.enable() };
-                        let _ = login_item.set_checked(al.is_enabled().unwrap_or(!on));
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, ev| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = ev
-                    {
-                        toggle_window(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            app.handle().on_menu_event(move |app, ev| match ev.id().as_ref() {
+                "show" => show_window(app),
+                "refresh" => {
+                    let a = app.clone();
+                    std::thread::spawn(move || refresh(&a));
+                }
+                "login" => {
+                    let al = app.autolaunch();
+                    let on = al.is_enabled().unwrap_or(false);
+                    let _ = if on { al.disable() } else { al.enable() };
+                    let _ = login_item.set_checked(al.is_enabled().unwrap_or(!on));
+                }
+                "quit" => app.exit(0),
+                _ => {}
+            });
+
+            // On a Mac one menu bar item shows both numbers as text. Windows tray
+            // icons can't show text, so it gets two icons with the numbers drawn in.
+            #[cfg(target_os = "macos")]
+            let trays = [(TRAY_ID, ring_icon(None), "Claude usage")];
+            #[cfg(not(target_os = "macos"))]
+            let trays = [
+                (TRAY_WEEK_ID, number_icon(None, false), "Weekly"),
+                (TRAY_ID, number_icon(None, true), "Session"),
+            ];
+            for (id, icon, tip) in trays {
+                TrayIconBuilder::with_id(id)
+                    .icon(icon)
+                    .tooltip(tip)
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(|tray, ev| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = ev
+                        {
+                            toggle_window(tray.app_handle());
+                        }
+                    })
+                    .build(app)?;
+            }
 
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {

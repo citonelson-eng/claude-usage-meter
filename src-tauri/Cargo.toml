@@ -1,6 +1,6 @@
 [package]
 name = "claude-usage-meter"
-version = "0.1.4"
+version = "0.1.5"
 description = "Always-on-top Claude plan usage meter"
 edition = "2021"
 

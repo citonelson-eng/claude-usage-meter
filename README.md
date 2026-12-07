@@ -4,7 +4,7 @@ A small always-on-top meter for your Claude plan limits. It shows one bar for ea
 
 - **Windows tray:** one icon with both numbers: **Session % on top, Weekly % on the bottom**, each half green, amber or red. Hover over it for reset times; click it to show or hide the meter window. Windows hides new tray icons behind the **^** arrow at first: click the **^**, then drag the icon onto the taskbar next to the clock.
 - **Mac menu bar:** a ring plus your numbers as text, for example "S 60%  W 59%". Click it to show or hide the meter window.
-- **Meter window:** stays on top of other windows. Drag it anywhere. Double-click it, or press **–**, to shrink it to a one-line pill. Double-click the pill to expand it again. **×** hides the window; the tray icon stays.
+- **Meter pill:** starts as a slim pill (**● S 74% | ● W 60%**) in the bottom-right corner, just above the clock, and stays on top of other windows, so your numbers always show even if Windows hides the tray icon. Drag it anywhere; it remembers where you put it. Double-click it to expand to the full card, and double-click the card (or press **–**) to shrink it back. **×** hides it; click the tray icon to bring it back.
 - **Bar colors:** green under 70%, amber from 70%, red from 90%.
 - **Tick mark:** shows how far you are through the current window. If the bar is past the tick, you're using the limit faster than time is passing ("ahead of pace").
 - **Weekly breakdown:** under the Weekly bar, a line shows how much of the weekly limit each product used (for example "Cowork 45% · Chats 9% · Claude Code 4%").

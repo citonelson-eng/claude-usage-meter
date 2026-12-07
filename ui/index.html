@@ -75,7 +75,8 @@
   const win = T.window.getCurrentWindow();
   const $ = (id) => document.getElementById(id);
   let snap = null;
-  let collapsed = localStorage.getItem("collapsed") === "1";
+  // Starts as the slim pill unless you've expanded it to the card.
+  let collapsed = localStorage.getItem("view") !== "card";
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const color = (p) => (p >= 90 ? "var(--red)" : p >= 70 ? "var(--amber)" : "var(--green)");
@@ -142,12 +143,22 @@
   async function fit() {
     await new Promise(requestAnimationFrame);
     const r = (collapsed ? $("pill") : $("card")).getBoundingClientRect();
-    await win.setSize(new T.dpi.LogicalSize(Math.ceil(r.width) + 8, Math.ceil(r.height) + 8));
+    const w = Math.ceil(r.width) + 8, h = Math.ceil(r.height) + 8;
+    await win.setSize(new T.dpi.LogicalSize(w, h));
+    // The first time, park it in the bottom-right corner, just above the clock.
+    // After that it stays wherever you drag it.
+    if (!localStorage.getItem("placed") && snap) {
+      localStorage.setItem("placed", "1");
+      const s = window.screen;
+      const x = (s.availLeft ?? 0) + s.availWidth - w - 8;
+      const y = (s.availTop ?? 0) + s.availHeight - h - 8;
+      await win.setPosition(new T.dpi.LogicalPosition(x, y));
+    }
   }
 
   function setCollapsed(v) {
     collapsed = v;
-    localStorage.setItem("collapsed", v ? "1" : "0");
+    localStorage.setItem("view", v ? "pill" : "card");
     render();
   }
 

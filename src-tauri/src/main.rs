@@ -19,8 +19,12 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const POLL_SECS: u64 = 120;
 const TRAY_ID: &str = "meter";
 
+const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
 const NO_LOGIN: &str = "Sign in to Claude Code first: run claude in a terminal, then type /login.";
 const EXPIRED: &str = "Your Claude Code sign-in expired. Open Claude Code once to refresh it.";
+const SIGNED_OUT: &str = "Claude Code is signed out. Run claude in a terminal, then type /login.";
 
 #[derive(Serialize, Clone)]
 struct Meter {
@@ -32,9 +36,16 @@ struct Meter {
     window_secs: Option<i64>,
 }
 
+#[derive(Serialize, Clone)]
+struct Share {
+    name: String,
+    percent: f64,
+}
+
 #[derive(Serialize, Clone, Default)]
 struct Snapshot {
     meters: Vec<Meter>,
+    weekly_shares: Vec<Share>,
     plan: Option<String>,
     error: Option<String>,
     fetched_at: Option<String>,
@@ -54,37 +65,75 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn credentials_json() -> Option<String> {
+#[derive(Clone)]
+enum Store {
+    #[cfg(target_os = "macos")]
+    Keychain,
+    File(PathBuf),
+}
+
+fn credentials_file() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".claude")))
+        .map(|d| d.join(".credentials.json"))
+}
+
+fn credentials_json() -> Option<(String, Store)> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = std::process::Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
             .output()
         {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() {
-                    return Some(s);
+                    return Some((s, Store::Keychain));
                 }
             }
         }
     }
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".claude")))?;
-    std::fs::read_to_string(dir.join(".credentials.json")).ok()
+    let path = credentials_file()?;
+    let s = std::fs::read_to_string(&path).ok()?;
+    Some((s, Store::File(path)))
+}
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+
+fn save_credentials(json: &str, store: &Store) -> Result<(), String> {
+    match store {
+        #[cfg(target_os = "macos")]
+        Store::Keychain => {
+            let user = std::env::var("USER").unwrap_or_default();
+            let ok = std::process::Command::new("/usr/bin/security")
+                .args(["add-generic-password", "-U", "-a", &user, "-s", KEYCHAIN_SERVICE, "-w", json])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok { Ok(()) } else { Err("keychain write failed".into()) }
+        }
+        Store::File(path) => {
+            let tmp = path.with_extension("json.meter-tmp");
+            std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        }
+    }
 }
 
 struct Creds {
     token: String,
     plan: Option<String>,
     expires_at: Option<i64>,
+    doc: Value,
+    store: Store,
 }
 
 fn read_creds() -> Result<Creds, String> {
-    let raw = credentials_json().ok_or(NO_LOGIN)?;
-    let v: Value = serde_json::from_str(&raw).map_err(|_| NO_LOGIN.to_string())?;
-    let o = v.get("claudeAiOauth").ok_or(NO_LOGIN)?;
+    let (raw, store) = credentials_json().ok_or(NO_LOGIN)?;
+    let doc: Value = serde_json::from_str(&raw).map_err(|_| NO_LOGIN.to_string())?;
+    let o = doc.get("claudeAiOauth").ok_or(NO_LOGIN)?;
     let token = o
         .get("accessToken")
         .and_then(Value::as_str)
@@ -95,44 +144,135 @@ fn read_creds() -> Result<Creds, String> {
         .and_then(Value::as_str)
         .map(title_case);
     let expires_at = o.get("expiresAt").and_then(Value::as_i64);
-    Ok(Creds { token, plan, expires_at })
+    Ok(Creds { token, plan, expires_at, doc, store })
+}
+
+/// Renews an expired sign-in the same way Claude Code does, and saves the result
+/// back where Claude Code keeps it, so Claude Code stays signed in too.
+fn renew(c: &mut Creds) -> Result<(), String> {
+    let o = c.doc.get("claudeAiOauth").ok_or(NO_LOGIN)?;
+    let refresh = o
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .ok_or(EXPIRED)?
+        .to_string();
+    let scope = o
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let mut body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh,
+        "client_id": CLIENT_ID,
+    });
+    if !scope.is_empty() {
+        body["scope"] = Value::String(scope);
+    }
+    let resp = ureq::post(TOKEN_URL)
+        .set("User-Agent", "claude-usage-meter/0.1")
+        .timeout(Duration::from_secs(30))
+        .send_json(body);
+    let r: Value = match resp {
+        Ok(r) => r.into_json().map_err(|_| EXPIRED.to_string())?,
+        Err(ureq::Error::Status(_, _)) => return Err(SIGNED_OUT.into()),
+        Err(_) => return Err("Can't reach Claude. Check your internet connection.".into()),
+    };
+    let access = r
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or(EXPIRED)?
+        .to_string();
+    let new_refresh = r
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or(refresh);
+    let expires_at = Utc::now().timestamp_millis()
+        + r.get("expires_in").and_then(Value::as_i64).unwrap_or(3600) * 1000;
+    let oauth = c.doc["claudeAiOauth"].as_object_mut().ok_or(NO_LOGIN)?;
+    oauth.insert("accessToken".into(), Value::String(access.clone()));
+    oauth.insert("refreshToken".into(), Value::String(new_refresh));
+    oauth.insert("expiresAt".into(), Value::from(expires_at));
+    save_credentials(&c.doc.to_string(), &c.store)?;
+    c.token = access;
+    c.expires_at = Some(expires_at);
+    Ok(())
 }
 
 // ---------- fetching and parsing usage ----------
 
-fn fetch() -> Result<(Vec<Meter>, Option<String>), String> {
-    let c = read_creds()?;
-    if let Some(exp) = c.expires_at {
-        if exp < Utc::now().timestamp_millis() {
-            return Err(EXPIRED.into());
-        }
-    }
-    let resp = ureq::get(USAGE_URL)
-        .set("Authorization", &format!("Bearer {}", c.token))
+enum CallErr {
+    Status(u16),
+    BadReply,
+    Network,
+}
+
+fn call_usage(token: &str) -> Result<Value, CallErr> {
+    match ureq::get(USAGE_URL)
+        .set("Authorization", &format!("Bearer {token}"))
         .set("anthropic-beta", "oauth-2025-04-20")
         .set("User-Agent", "claude-usage-meter/0.1")
         .timeout(Duration::from_secs(20))
-        .call();
+        .call()
+    {
+        Ok(r) => r.into_json().map_err(|_| CallErr::BadReply),
+        Err(ureq::Error::Status(code, _)) => Err(CallErr::Status(code)),
+        Err(_) => Err(CallErr::Network),
+    }
+}
+
+fn fetch() -> Result<(Vec<Meter>, Vec<Share>, Option<String>), String> {
+    let mut c = read_creds()?;
+    // Claude Code renews its own sign-in while it runs. Only step in once it has
+    // actually expired, so the two never renew at the same time.
+    if c.expires_at.is_some_and(|exp| exp < Utc::now().timestamp_millis()) {
+        renew(&mut c)?;
+    }
+    let mut resp = call_usage(&c.token);
+    if matches!(resp, Err(CallErr::Status(401))) && renew(&mut c).is_ok() {
+        resp = call_usage(&c.token);
+    }
     let v: Value = match resp {
-        Ok(r) => r
-            .into_json()
-            .map_err(|_| "Got an unexpected reply from Claude.".to_string())?,
-        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
-            return Err(EXPIRED.into())
-        }
-        Err(ureq::Error::Status(429, _)) => {
+        Ok(v) => v,
+        Err(CallErr::Status(401)) | Err(CallErr::Status(403)) => return Err(EXPIRED.into()),
+        Err(CallErr::Status(429)) => {
             return Err("Claude is limiting usage checks. Trying again shortly.".into())
         }
-        Err(ureq::Error::Status(code, _)) => {
+        Err(CallErr::Status(code)) => {
             return Err(format!("Can't read usage right now (error {code})."))
         }
-        Err(_) => return Err("Can't reach Claude. Check your internet connection.".into()),
+        Err(CallErr::BadReply) => return Err("Got an unexpected reply from Claude.".into()),
+        Err(CallErr::Network) => {
+            return Err("Can't reach Claude. Check your internet connection.".into())
+        }
     };
     let meters = parse(&v);
     if meters.is_empty() {
         return Err("Can't read usage right now: the reply had no meters.".into());
     }
-    Ok((meters, c.plan))
+    Ok((meters, parse_shares(&v), c.plan))
+}
+
+/// The weekly limit split by product (Cowork, Chats, Claude Code...), largest first.
+fn parse_shares(v: &Value) -> Vec<Share> {
+    let mut out: Vec<Share> = v
+        .pointer("/seven_day_breakdown/rows")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    Some(Share {
+                        name: r.get("display_name")?.as_str()?.to_string(),
+                        percent: r.get("percent_of_limit")?.as_f64()?,
+                    })
+                })
+                .filter(|s| s.percent >= 1.0)
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| b.percent.total_cmp(&a.percent));
+    out
 }
 
 fn parse(v: &Value) -> Vec<Meter> {
@@ -239,9 +379,10 @@ fn refresh(app: &AppHandle) {
     let snap = {
         let mut last = state.last.lock().unwrap();
         match result {
-            Ok((meters, plan)) => {
+            Ok((meters, weekly_shares, plan)) => {
                 *last = Snapshot {
                     meters,
+                    weekly_shares,
                     plan,
                     error: None,
                     fetched_at: Some(Utc::now().to_rfc3339()),

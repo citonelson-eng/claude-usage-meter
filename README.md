@@ -6,6 +6,7 @@ A small always-on-top meter for your Claude plan limits. It shows one bar for ea
 - **Meter window:** stays on top of other windows. Drag it anywhere. Double-click it, or press **–**, to shrink it to a one-line pill. Double-click the pill to expand it again. **×** hides the window; the tray icon stays.
 - **Bar colors:** green under 70%, amber from 70%, red from 90%.
 - **Tick mark:** shows how far you are through the current window. If the bar is past the tick, you're using the limit faster than time is passing ("ahead of pace").
+- **Weekly breakdown:** under the Weekly bar, a line shows how much of the weekly limit each product used (for example "Cowork 45% · Chats 9% · Claude Code 4%").
 - **Alerts:** one notification at 80% and one at 95% per limit, and another when that limit resets.
 - Right-click the tray icon for **Refresh now**, **Start at login** and **Quit**. The meter refreshes every 2 minutes.
 
@@ -16,7 +17,7 @@ The meter reads the sign-in that **Claude Code** stores on your computer, so you
 1. A Claude Pro or Max plan.
 2. Claude Code installed and signed in. In a terminal, run `claude` and type `/login` once.
 
-If your Claude Code sign-in expires, the meter says so. Open Claude Code once and it refreshes.
+Claude Code's sign-in expires every few hours and Claude Code renews it while it runs. When Claude Code isn't running, the meter renews it the same way and saves it back, so Claude Code stays signed in too. If the sign-in can't be renewed, the meter tells you to run `claude` and type `/login` again.
 
 > The meter uses the same private usage data Claude's own apps use. It isn't an official API, so a Claude update could break the meter until it's fixed. When that happens the meter says "Can't read usage right now" rather than showing wrong numbers. Your sign-in never leaves your computer except to ask Anthropic for your usage.
 

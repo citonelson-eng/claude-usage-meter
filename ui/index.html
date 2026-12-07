@@ -123,6 +123,9 @@
           ${e === null ? "" : `<div class="tick" style="left:${(e * 100).toFixed(1)}%" title="How far through this window you are"></div>`}
         </div>
         <div class="note${ahead ? " hot" : ""}">${esc(note)}</div>
+        ${m.key === "seven_day" && snap.weekly_shares?.length
+          ? `<div class="note" title="How much of your weekly limit each product used">${snap.weekly_shares.map((s) => `${esc(s.name)} ${Math.round(s.percent)}%`).join(" · ")}</div>`
+          : ""}
       </div>`;
     }).join("");
 

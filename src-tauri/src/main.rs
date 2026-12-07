@@ -18,8 +18,6 @@ use tauri_plugin_notification::NotificationExt;
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const POLL_SECS: u64 = 120;
 const TRAY_ID: &str = "meter";
-#[cfg(not(target_os = "macos"))]
-const TRAY_WEEK_ID: &str = "meter-week";
 
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -497,68 +495,60 @@ fn glyph(c: char) -> [u8; 5] {
     }
 }
 
-/// Signed distance from a pixel centre to a 32x32 rounded square inset by `inset`.
-fn rounded_dist(px: f64, py: f64, inset: f64, radius: f64) -> f64 {
-    let half = 16.0 - inset;
-    let qx = ((px - 16.0).abs() - (half - radius)).max(0.0);
-    let qy = ((py - 16.0).abs() - (half - radius)).max(0.0);
-    (qx * qx + qy * qy).sqrt() - radius
+/// Signed distance from a pixel centre to a rounded rectangle.
+fn rect_dist(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> f64 {
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+    let qx = ((px - cx).abs() - (hw - r)).max(0.0);
+    let qy = ((py - cy).abs() - (hh - r)).max(0.0);
+    (qx * qx + qy * qy).sqrt() - r
 }
 
-/// A tray icon showing a percentage as digits. `solid` draws a filled tile
-/// (used for Session); otherwise an outlined tile with coloured digits (Weekly).
-fn number_icon(pct: Option<f64>, solid: bool) -> Image<'static> {
+/// One tray icon with both numbers: Session on the top half, Weekly on the
+/// bottom half, each half coloured green / amber / red by its own value.
+/// Windows tends to hide a second tray icon, so both live in one.
+fn split_icon(session: Option<f64>, weekly: Option<f64>) -> Image<'static> {
     const S: u32 = 32;
-    let text = match pct {
-        Some(p) => format!("{}", p.round().clamp(0.0, 999.0) as i64),
-        None => "-".into(),
-    };
-    let col = pct.map(color_for).unwrap_or([0x88, 0x87, 0x80]);
-    let ink: [u8; 3] = if !solid {
-        col
-    } else if pct.is_some_and(|p| (70.0..90.0).contains(&p)) {
-        [0x41, 0x24, 0x02]
-    } else {
-        [0xFF, 0xFF, 0xFF]
-    };
     let mut buf = vec![0u8; (S * S * 4) as usize];
-    let mut put = |x: u32, y: u32, rgb: [u8; 3], a: f64| {
-        let i = ((y * S + x) * 4) as usize;
-        let a = (a.clamp(0.0, 1.0) * 255.0) as u8;
-        if a >= buf[i + 3] {
-            buf[i..i + 3].copy_from_slice(&rgb);
-            buf[i + 3] = a;
-        }
-    };
-    for y in 0..S {
-        for x in 0..S {
-            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-            let outer = (0.5 - rounded_dist(px, py, 0.5, 7.0)).clamp(0.0, 1.0);
-            let cover = if solid {
-                outer
-            } else {
-                let inner = (0.5 - rounded_dist(px, py, 3.5, 4.5)).clamp(0.0, 1.0);
-                (outer - inner).max(0.0)
-            };
-            if cover > 0.0 {
-                put(x, y, col, cover);
+    for (half, pct) in [(0u32, session), (1u32, weekly)] {
+        let col = pct.map(color_for).unwrap_or([0x88, 0x87, 0x80]);
+        let ink: [u8; 3] = if pct.is_some_and(|p| (70.0..90.0).contains(&p)) {
+            [0x41, 0x24, 0x02]
+        } else {
+            [0xFF, 0xFF, 0xFF]
+        };
+        let (top, bottom) = if half == 0 { (0.0, 15.25) } else { (16.75, 32.0) };
+        for y in 0..S {
+            for x in 0..S {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let cover = (0.5 - rect_dist(px, py, 0.0, top, 32.0, bottom, 4.0)).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let i = ((y * S + x) * 4) as usize;
+                    buf[i..i + 3].copy_from_slice(&col);
+                    buf[i + 3] = (cover * 255.0) as u8;
+                }
             }
         }
-    }
-    let n = text.chars().count() as u32;
-    let scale = if n <= 2 { 4 } else { 3 };
-    let gap = if n <= 2 { 2 } else { 1 };
-    let width = n * 3 * scale + (n - 1) * gap;
-    let (x0, y0) = ((S - width) / 2, (S - 5 * scale) / 2);
-    for (i, c) in text.chars().enumerate() {
-        let g = glyph(c);
-        let cx = x0 + i as u32 * (3 * scale + gap);
-        for (row, bits) in g.iter().enumerate() {
-            for colx in 0..3u32 {
-                if bits & (4 >> colx) != 0 {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let (x, y) = (cx + colx * scale + dx, y0 + row as u32 * scale + dy);
+        let text = match pct {
+            Some(p) => format!("{}", p.round().clamp(0.0, 999.0) as i64),
+            None => "-".into(),
+        };
+        let n = text.chars().count() as u32;
+        let (sx, sy) = (if n <= 2 { 3 } else { 2 }, 2u32);
+        let gap = if n <= 2 { 2 } else { 1 };
+        let width = n * 3 * sx + (n - 1) * gap;
+        let x0 = (S - width) / 2;
+        let y0 = if half == 0 { 3 } else { 19 };
+        for (i, c) in text.chars().enumerate() {
+            let cx = x0 + i as u32 * (3 * sx + gap);
+            for (row, bits) in glyph(c).iter().enumerate() {
+                for colx in 0..3u32 {
+                    if bits & (4 >> colx) == 0 {
+                        continue;
+                    }
+                    for dy in 0..sy {
+                        for dx in 0..sx {
+                            let (x, y) = (cx + colx * sx + dx, y0 + row as u32 * sy + dy);
                             let i = ((y * S + x) * 4) as usize;
                             buf[i..i + 3].copy_from_slice(&ink);
                             buf[i + 3] = 255;
@@ -602,12 +592,15 @@ fn update_tray(app: &AppHandle, snap: &Snapshot) {
     #[cfg(not(target_os = "macos"))]
     {
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
-            let _ = tray.set_icon(Some(number_icon(session.map(|m| m.percent), true)));
-            let _ = tray.set_tooltip(Some(tip_for(session, "Session", snap)));
-        }
-        if let Some(tray) = app.tray_by_id(TRAY_WEEK_ID) {
-            let _ = tray.set_icon(Some(number_icon(weekly.map(|m| m.percent), false)));
-            let _ = tray.set_tooltip(Some(tip_for(weekly, "Weekly", snap)));
+            let _ = tray.set_icon(Some(split_icon(
+                session.map(|m| m.percent),
+                weekly.map(|m| m.percent),
+            )));
+            let _ = tray.set_tooltip(Some(format!(
+                "{}\n{}",
+                tip_for(session, "Session (top)", snap),
+                tip_for(weekly, "Weekly (bottom)", snap)
+            )));
         }
     }
 }
@@ -695,10 +688,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             let trays = [(TRAY_ID, ring_icon(None), "Claude usage")];
             #[cfg(not(target_os = "macos"))]
-            let trays = [
-                (TRAY_WEEK_ID, number_icon(None, false), "Weekly"),
-                (TRAY_ID, number_icon(None, true), "Session"),
-            ];
+            let trays = [(TRAY_ID, split_icon(None, None), "Claude usage")];
             for (id, icon, tip) in trays {
                 TrayIconBuilder::with_id(id)
                     .icon(icon)

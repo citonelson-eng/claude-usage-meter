@@ -147,12 +147,9 @@
     await win.setSize(new T.dpi.LogicalSize(w, h));
     // The first time, park it in the bottom-right corner, just above the clock.
     // After that it stays wherever you drag it.
-    if (!localStorage.getItem("placed") && snap) {
-      localStorage.setItem("placed", "1");
-      const s = window.screen;
-      const x = (s.availLeft ?? 0) + s.availWidth - w - 8;
-      const y = (s.availTop ?? 0) + s.availHeight - h - 8;
-      await win.setPosition(new T.dpi.LogicalPosition(x, y));
+    if (!localStorage.getItem("parked") && snap) {
+      localStorage.setItem("parked", "1");
+      await T.core.invoke("park_window");
     }
   }
 

@@ -630,6 +630,25 @@ fn get_snapshot(state: tauri::State<AppState>) -> Snapshot {
     state.last.lock().unwrap().clone()
 }
 
+/// Puts the window in the bottom-right corner of the main screen, just above
+/// the taskbar (or dock). Done twice: moving to a screen with a different
+/// display scaling resizes the window, so the second pass uses the new size.
+#[tauri::command]
+async fn park_window(window: tauri::WebviewWindow) {
+    for pass in 0..2 {
+        let Ok(Some(m)) = window.primary_monitor() else { return };
+        let Ok(size) = window.outer_size() else { return };
+        let area = m.work_area();
+        let margin = (8.0 * m.scale_factor()) as i32;
+        let x = area.position.x + area.size.width as i32 - size.width as i32 - margin;
+        let y = area.position.y + area.size.height as i32 - size.height as i32 - margin;
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        if pass == 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+}
+
 #[tauri::command]
 async fn refresh_now(app: AppHandle) {
     let _ = tauri::async_runtime::spawn_blocking(move || refresh(&app)).await;
@@ -647,7 +666,7 @@ fn main() {
                 .build(),
         )
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![get_snapshot, refresh_now])
+        .invoke_handler(tauri::generate_handler![get_snapshot, refresh_now, park_window])
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
                 api.prevent_close();
